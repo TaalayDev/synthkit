@@ -1,1 +1,1 @@
-rootProject.name = 'synthkit'
+rootProject.name = "synthkit"

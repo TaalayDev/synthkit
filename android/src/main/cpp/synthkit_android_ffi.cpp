@@ -24,6 +24,15 @@ constexpr int kChannels = 2;
 constexpr size_t kBufferFrames = 256;
 constexpr double kPi = 3.14159265358979323846;
 
+// Verified Android SDK constants (API 24+).
+constexpr jint kAudioUsageMedia = 1;           // AudioAttributes.USAGE_MEDIA
+constexpr jint kAudioContentTypeMusic = 2;     // AudioAttributes.CONTENT_TYPE_MUSIC
+constexpr jint kChannelOutStereo = 12;         // AudioFormat.CHANNEL_OUT_STEREO
+constexpr jint kEncodingPcm16Bit = 2;          // AudioFormat.ENCODING_PCM_16BIT
+constexpr jint kAudioTrackModeStream = 1;      // AudioTrack.MODE_STREAM
+constexpr jint kAudioTrackStateInitialized = 1;  // AudioTrack.STATE_INITIALIZED
+constexpr jint kAudioTrackWriteBlocking = 0;   // AudioTrack.WRITE_BLOCKING
+
 JavaVM* g_jvm = nullptr;
 thread_local std::string g_last_error;
 
@@ -181,66 +190,249 @@ class ScopedEnv {
   bool attached_ = false;
 };
 
+template <typename T>
+class ScopedLocalRef {
+ public:
+  ScopedLocalRef(JNIEnv* env, T ref) : env_(env), ref_(ref) {}
+  ~ScopedLocalRef() {
+    if (env_ != nullptr && ref_ != nullptr) {
+      env_->DeleteLocalRef(ref_);
+    }
+  }
+
+  ScopedLocalRef(const ScopedLocalRef&) = delete;
+  ScopedLocalRef& operator=(const ScopedLocalRef&) = delete;
+
+  T get() const { return ref_; }
+  explicit operator bool() const { return ref_ != nullptr; }
+
+ private:
+  JNIEnv* env_ = nullptr;
+  T ref_ = nullptr;
+};
+
 class AudioTrackBridge {
  public:
   AudioTrackBridge() = default;
-  ~AudioTrackBridge() { Close(); }
+  ~AudioTrackBridge() {
+    try {
+      Close();
+    } catch (...) {
+    }
+  }
 
   void Open() {
     ScopedEnv scoped_env;
     JNIEnv* env = scoped_env.get();
 
-    jclass local_class = env->FindClass("android/media/AudioTrack");
-    if (local_class == nullptr) {
-      throw std::runtime_error("Unable to find android.media.AudioTrack.");
+    try {
+      ScopedLocalRef<jclass> local_track_class(
+          env, env->FindClass("android/media/AudioTrack"));
+      if (!local_track_class) {
+        CheckException(env, "Unable to find android.media.AudioTrack.");
+        throw std::runtime_error("Unable to find android.media.AudioTrack.");
+      }
+      audio_track_class_ =
+          reinterpret_cast<jclass>(env->NewGlobalRef(local_track_class.get()));
+
+      const jint min_buffer_size = env->CallStaticIntMethod(
+          audio_track_class_, GetMinBufferSize(env), kSampleRate,
+          kChannelOutStereo, kEncodingPcm16Bit);
+      CheckException(env, "AudioTrack.getMinBufferSize() failed.");
+      if (min_buffer_size <= 0) {
+        throw std::runtime_error(
+            "AudioTrack.getMinBufferSize() returned an invalid size.");
+      }
+
+      const jint desired_buffer_size = std::max(
+          min_buffer_size, static_cast<jint>(kBufferFrames * kChannels * 2 * 4));
+
+      // Build AudioAttributes (USAGE_MEDIA / CONTENT_TYPE_MUSIC).
+      ScopedLocalRef<jclass> attr_builder_class(
+          env, env->FindClass("android/media/AudioAttributes$Builder"));
+      if (!attr_builder_class) {
+        CheckException(env, "Unable to find AudioAttributes.Builder.");
+        throw std::runtime_error("Unable to find AudioAttributes.Builder.");
+      }
+      jmethodID attr_ctor =
+          env->GetMethodID(attr_builder_class.get(), "<init>", "()V");
+      jmethodID set_usage = env->GetMethodID(
+          attr_builder_class.get(), "setUsage",
+          "(I)Landroid/media/AudioAttributes$Builder;");
+      jmethodID set_content_type = env->GetMethodID(
+          attr_builder_class.get(), "setContentType",
+          "(I)Landroid/media/AudioAttributes$Builder;");
+      jmethodID attr_build = env->GetMethodID(
+          attr_builder_class.get(), "build",
+          "()Landroid/media/AudioAttributes;");
+
+      ScopedLocalRef<jobject> attr_builder(
+          env, env->NewObject(attr_builder_class.get(), attr_ctor));
+      CheckException(env, "Failed to create AudioAttributes.Builder.");
+      ScopedLocalRef<jobject> attr_builder_usage(
+          env, env->CallObjectMethod(attr_builder.get(), set_usage,
+                                     kAudioUsageMedia));
+      CheckException(env, "AudioAttributes.Builder.setUsage() failed.");
+      ScopedLocalRef<jobject> attr_builder_content(
+          env, env->CallObjectMethod(attr_builder_usage.get(), set_content_type,
+                                     kAudioContentTypeMusic));
+      CheckException(env, "AudioAttributes.Builder.setContentType() failed.");
+      ScopedLocalRef<jobject> audio_attributes(
+          env, env->CallObjectMethod(attr_builder_content.get(), attr_build));
+      CheckException(env, "AudioAttributes.Builder.build() failed.");
+
+      // Build AudioFormat (44.1 kHz, stereo, 16-bit PCM).
+      ScopedLocalRef<jclass> format_builder_class(
+          env, env->FindClass("android/media/AudioFormat$Builder"));
+      if (!format_builder_class) {
+        CheckException(env, "Unable to find AudioFormat.Builder.");
+        throw std::runtime_error("Unable to find AudioFormat.Builder.");
+      }
+      jmethodID format_ctor =
+          env->GetMethodID(format_builder_class.get(), "<init>", "()V");
+      jmethodID set_sample_rate = env->GetMethodID(
+          format_builder_class.get(), "setSampleRate",
+          "(I)Landroid/media/AudioFormat$Builder;");
+      jmethodID set_channel_mask = env->GetMethodID(
+          format_builder_class.get(), "setChannelMask",
+          "(I)Landroid/media/AudioFormat$Builder;");
+      jmethodID set_encoding = env->GetMethodID(
+          format_builder_class.get(), "setEncoding",
+          "(I)Landroid/media/AudioFormat$Builder;");
+      jmethodID format_build = env->GetMethodID(
+          format_builder_class.get(), "build", "()Landroid/media/AudioFormat;");
+
+      ScopedLocalRef<jobject> format_builder(
+          env, env->NewObject(format_builder_class.get(), format_ctor));
+      CheckException(env, "Failed to create AudioFormat.Builder.");
+      ScopedLocalRef<jobject> format_builder_rate(
+          env,
+          env->CallObjectMethod(format_builder.get(), set_sample_rate,
+                                kSampleRate));
+      CheckException(env, "AudioFormat.Builder.setSampleRate() failed.");
+      ScopedLocalRef<jobject> format_builder_mask(
+          env, env->CallObjectMethod(format_builder_rate.get(),
+                                     set_channel_mask, kChannelOutStereo));
+      CheckException(env, "AudioFormat.Builder.setChannelMask() failed.");
+      ScopedLocalRef<jobject> format_builder_enc(
+          env, env->CallObjectMethod(format_builder_mask.get(), set_encoding,
+                                     kEncodingPcm16Bit));
+      CheckException(env, "AudioFormat.Builder.setEncoding() failed.");
+      ScopedLocalRef<jobject> audio_format(
+          env, env->CallObjectMethod(format_builder_enc.get(), format_build));
+      CheckException(env, "AudioFormat.Builder.build() failed.");
+
+      // Build AudioTrack via AudioTrack.Builder (non-deprecated, API 23+).
+      ScopedLocalRef<jclass> track_builder_class(
+          env, env->FindClass("android/media/AudioTrack$Builder"));
+      if (!track_builder_class) {
+        CheckException(env, "Unable to find AudioTrack.Builder.");
+        throw std::runtime_error("Unable to find AudioTrack.Builder.");
+      }
+      jmethodID track_builder_ctor =
+          env->GetMethodID(track_builder_class.get(), "<init>", "()V");
+      jmethodID set_audio_attributes = env->GetMethodID(
+          track_builder_class.get(), "setAudioAttributes",
+          "(Landroid/media/AudioAttributes;)Landroid/media/AudioTrack$Builder;");
+      jmethodID set_audio_format = env->GetMethodID(
+          track_builder_class.get(), "setAudioFormat",
+          "(Landroid/media/AudioFormat;)Landroid/media/AudioTrack$Builder;");
+      jmethodID set_buffer_size = env->GetMethodID(
+          track_builder_class.get(), "setBufferSizeInBytes",
+          "(I)Landroid/media/AudioTrack$Builder;");
+      jmethodID set_transfer_mode = env->GetMethodID(
+          track_builder_class.get(), "setTransferMode",
+          "(I)Landroid/media/AudioTrack$Builder;");
+      jmethodID track_build = env->GetMethodID(
+          track_builder_class.get(), "build", "()Landroid/media/AudioTrack;");
+
+      ScopedLocalRef<jobject> track_builder(
+          env, env->NewObject(track_builder_class.get(), track_builder_ctor));
+      CheckException(env, "Failed to create AudioTrack.Builder.");
+      ScopedLocalRef<jobject> tb_attrs(
+          env, env->CallObjectMethod(track_builder.get(), set_audio_attributes,
+                                     audio_attributes.get()));
+      CheckException(env, "AudioTrack.Builder.setAudioAttributes() failed.");
+      ScopedLocalRef<jobject> tb_format(
+          env, env->CallObjectMethod(tb_attrs.get(), set_audio_format,
+                                     audio_format.get()));
+      CheckException(env, "AudioTrack.Builder.setAudioFormat() failed.");
+      ScopedLocalRef<jobject> tb_buf(
+          env, env->CallObjectMethod(tb_format.get(), set_buffer_size,
+                                     desired_buffer_size));
+      CheckException(env, "AudioTrack.Builder.setBufferSizeInBytes() failed.");
+      ScopedLocalRef<jobject> tb_mode(
+          env, env->CallObjectMethod(tb_buf.get(), set_transfer_mode,
+                                     kAudioTrackModeStream));
+      CheckException(env, "AudioTrack.Builder.setTransferMode() failed.");
+      ScopedLocalRef<jobject> local_track(
+          env, env->CallObjectMethod(tb_mode.get(), track_build));
+      CheckException(env, "Failed to build AudioTrack.");
+      if (!local_track) {
+        throw std::runtime_error("AudioTrack.Builder.build() returned null.");
+      }
+
+      audio_track_ = env->NewGlobalRef(local_track.get());
+
+      // Pre-resolve method IDs before starting playback/render thread.
+      (void)GetWrite(env);
+      (void)GetPause(env);
+      (void)GetStop(env);
+      (void)GetFlush(env);
+      (void)GetRelease(env);
+
+      const jint state = env->CallIntMethod(audio_track_, GetState(env));
+      CheckException(env, "AudioTrack.getState() failed.");
+      if (state != kAudioTrackStateInitialized) {
+        throw std::runtime_error("AudioTrack failed to initialize.");
+      }
+
+      env->CallVoidMethod(audio_track_, GetPlay(env));
+      CheckException(env, "AudioTrack.play() failed.");
+    } catch (...) {
+      Close();
+      throw;
     }
-    audio_track_class_ = reinterpret_cast<jclass>(env->NewGlobalRef(local_class));
-    env->DeleteLocalRef(local_class);
-
-    const jint min_buffer_size =
-        env->CallStaticIntMethod(audio_track_class_, GetMinBufferSize(env),
-                                 kSampleRate, 12, 2);
-    if (CheckException(env, "AudioTrack.getMinBufferSize() failed.")) {
-      return;
-    }
-
-    const jint desired_buffer_size =
-        std::max(min_buffer_size, static_cast<jint>(kBufferFrames * kChannels * 2 * 4));
-
-    jobject local_track = env->NewObject(audio_track_class_, GetConstructor(env), 3,
-                                         kSampleRate, 12, 2, desired_buffer_size, 1);
-    if (local_track == nullptr || CheckException(env, "Failed to create AudioTrack.")) {
-      return;
-    }
-    audio_track_ = env->NewGlobalRef(local_track);
-    env->DeleteLocalRef(local_track);
-
-    env->CallVoidMethod(audio_track_, GetPlay(env));
-    CheckException(env, "AudioTrack.play() failed.");
   }
 
-  void Write(const int16_t* data, size_t sample_count) {
-    ScopedEnv scoped_env;
-    JNIEnv* env = scoped_env.get();
+  // Signals AudioTrack to pause/stop so any blocking write() returns promptly
+  // before the render thread is joined.
+  void RequestStop() {
     if (audio_track_ == nullptr) {
       return;
     }
-
-    jshortArray buffer = env->NewShortArray(static_cast<jsize>(sample_count));
-    if (buffer == nullptr) {
-      throw std::runtime_error("Failed to allocate JNI audio buffer.");
+    try {
+      ScopedEnv scoped_env;
+      JNIEnv* env = scoped_env.get();
+      env->CallVoidMethod(audio_track_, GetPause(env));
+      env->ExceptionClear();
+      env->CallVoidMethod(audio_track_, GetStop(env));
+      env->ExceptionClear();
+    } catch (...) {
     }
+  }
+
+  bool Write(JNIEnv* env, jshortArray buffer, const int16_t* data,
+             size_t sample_count) {
+    if (env == nullptr || buffer == nullptr || audio_track_ == nullptr) {
+      return false;
+    }
+
     env->SetShortArrayRegion(buffer, 0, static_cast<jsize>(sample_count),
                              reinterpret_cast<const jshort*>(data));
-    if (CheckException(env, "Failed to upload audio samples.")) {
-      env->DeleteLocalRef(buffer);
-      return;
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      return false;
     }
 
-    env->CallIntMethod(audio_track_, GetWrite(env), buffer, 0,
-                       static_cast<jint>(sample_count), 0);
-    CheckException(env, "AudioTrack.write() failed.");
-    env->DeleteLocalRef(buffer);
+    const jint written = env->CallIntMethod(
+        audio_track_, GetWrite(env), buffer, 0,
+        static_cast<jint>(sample_count), kAudioTrackWriteBlocking);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      return false;
+    }
+    return written >= 0;
   }
 
   void Close() {
@@ -248,30 +440,44 @@ class AudioTrackBridge {
       return;
     }
 
-    ScopedEnv scoped_env;
-    JNIEnv* env = scoped_env.get();
+    try {
+      ScopedEnv scoped_env;
+      JNIEnv* env = scoped_env.get();
 
-    if (audio_track_ != nullptr) {
-      env->CallVoidMethod(audio_track_, GetPause(env));
-      env->ExceptionClear();
-      env->CallVoidMethod(audio_track_, GetFlush(env));
-      env->ExceptionClear();
-      env->CallVoidMethod(audio_track_, GetRelease(env));
-      env->ExceptionClear();
-      env->DeleteGlobalRef(audio_track_);
+      if (audio_track_ != nullptr) {
+        env->CallVoidMethod(audio_track_, GetPause(env));
+        env->ExceptionClear();
+        env->CallVoidMethod(audio_track_, GetFlush(env));
+        env->ExceptionClear();
+        env->CallVoidMethod(audio_track_, GetRelease(env));
+        env->ExceptionClear();
+        env->DeleteGlobalRef(audio_track_);
+        audio_track_ = nullptr;
+      }
+
+      if (audio_track_class_ != nullptr) {
+        env->DeleteGlobalRef(audio_track_class_);
+        audio_track_class_ = nullptr;
+      }
+    } catch (...) {
       audio_track_ = nullptr;
-    }
-
-    if (audio_track_class_ != nullptr) {
-      env->DeleteGlobalRef(audio_track_class_);
       audio_track_class_ = nullptr;
     }
+
+    get_min_buffer_size_ = nullptr;
+    get_state_ = nullptr;
+    play_ = nullptr;
+    pause_ = nullptr;
+    stop_ = nullptr;
+    flush_ = nullptr;
+    release_ = nullptr;
+    write_ = nullptr;
   }
 
  private:
-  bool CheckException(JNIEnv* env, const char* fallback_message) {
+  void CheckException(JNIEnv* env, const char* fallback_message) {
     if (!env->ExceptionCheck()) {
-      return false;
+      return;
     }
     env->ExceptionClear();
     throw std::runtime_error(fallback_message);
@@ -279,17 +485,17 @@ class AudioTrackBridge {
 
   jmethodID GetMinBufferSize(JNIEnv* env) {
     if (get_min_buffer_size_ == nullptr) {
-      get_min_buffer_size_ =
-          env->GetStaticMethodID(audio_track_class_, "getMinBufferSize", "(III)I");
+      get_min_buffer_size_ = env->GetStaticMethodID(
+          audio_track_class_, "getMinBufferSize", "(III)I");
     }
     return get_min_buffer_size_;
   }
 
-  jmethodID GetConstructor(JNIEnv* env) {
-    if (constructor_ == nullptr) {
-      constructor_ = env->GetMethodID(audio_track_class_, "<init>", "(IIIIII)V");
+  jmethodID GetState(JNIEnv* env) {
+    if (get_state_ == nullptr) {
+      get_state_ = env->GetMethodID(audio_track_class_, "getState", "()I");
     }
-    return constructor_;
+    return get_state_;
   }
 
   jmethodID GetPlay(JNIEnv* env) {
@@ -304,6 +510,13 @@ class AudioTrackBridge {
       pause_ = env->GetMethodID(audio_track_class_, "pause", "()V");
     }
     return pause_;
+  }
+
+  jmethodID GetStop(JNIEnv* env) {
+    if (stop_ == nullptr) {
+      stop_ = env->GetMethodID(audio_track_class_, "stop", "()V");
+    }
+    return stop_;
   }
 
   jmethodID GetFlush(JNIEnv* env) {
@@ -322,8 +535,7 @@ class AudioTrackBridge {
 
   jmethodID GetWrite(JNIEnv* env) {
     if (write_ == nullptr) {
-      write_ =
-          env->GetMethodID(audio_track_class_, "write", "([SIII)I");
+      write_ = env->GetMethodID(audio_track_class_, "write", "([SIII)I");
     }
     return write_;
   }
@@ -331,9 +543,10 @@ class AudioTrackBridge {
   jclass audio_track_class_ = nullptr;
   jobject audio_track_ = nullptr;
   jmethodID get_min_buffer_size_ = nullptr;
-  jmethodID constructor_ = nullptr;
+  jmethodID get_state_ = nullptr;
   jmethodID play_ = nullptr;
   jmethodID pause_ = nullptr;
+  jmethodID stop_ = nullptr;
   jmethodID flush_ = nullptr;
   jmethodID release_ = nullptr;
   jmethodID write_ = nullptr;
@@ -385,7 +598,12 @@ int32_t WrapFfiCall(Callback&& callback) {
 class AndroidFfiBridge {
  public:
   AndroidFfiBridge() = default;
-  ~AndroidFfiBridge() { DisposeEngine(); }
+  ~AndroidFfiBridge() {
+    try {
+      DisposeEngine();
+    } catch (...) {
+    }
+  }
 
   void Initialize(double master_volume) {
     {
@@ -420,6 +638,7 @@ class AndroidFfiBridge {
       voices_.clear();
     }
     cv_.notify_all();
+    audio_track_.RequestStop();
     if (scheduler_thread_.joinable()) {
       scheduler_thread_.join();
     }
@@ -550,10 +769,26 @@ class AndroidFfiBridge {
   }
 
   void RenderLoop() {
-    std::vector<int16_t> buffer(kBufferFrames * kChannels);
-    while (IsRunning()) {
-      FillBuffer(buffer);
-      audio_track_.Write(buffer.data(), buffer.size());
+    try {
+      ScopedEnv scoped_env;
+      JNIEnv* env = scoped_env.get();
+      std::vector<int16_t> buffer(kBufferFrames * kChannels);
+      ScopedLocalRef<jshortArray> jni_buffer(
+          env, env->NewShortArray(static_cast<jsize>(buffer.size())));
+      if (!jni_buffer) {
+        env->ExceptionClear();
+        return;
+      }
+
+      while (IsRunning()) {
+        FillBuffer(buffer);
+        if (!audio_track_.Write(env, jni_buffer.get(), buffer.data(),
+                                buffer.size())) {
+          break;
+        }
+      }
+    } catch (...) {
+      // Never allow an uncaught C++ exception to terminate the audio thread.
     }
   }
 
@@ -607,31 +842,37 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
   return JNI_VERSION_1_6;
 }
 
+#define SYNTHKIT_FFI_EXPORT __attribute__((visibility("default"))) __attribute__((used))
+
 extern "C" {
 
-int32_t synthkit_ffi_is_supported() { return 1; }
+SYNTHKIT_FFI_EXPORT int32_t synthkit_ffi_is_supported() { return 1; }
 
-int32_t synthkit_ffi_get_backend_name() {
+SYNTHKIT_FFI_EXPORT int32_t synthkit_ffi_get_backend_name() {
   g_last_error = "ffi-android";
   return 1;
 }
 
-const char* synthkit_ffi_last_error_message() { return g_last_error.c_str(); }
+SYNTHKIT_FFI_EXPORT const char* synthkit_ffi_last_error_message() {
+  return g_last_error.c_str();
+}
 
-int32_t synthkit_ffi_initialize(double master_volume) {
+SYNTHKIT_FFI_EXPORT int32_t synthkit_ffi_initialize(double master_volume) {
   return WrapFfiCall([&]() { GetBridge().Initialize(master_volume); });
 }
 
-void synthkit_ffi_dispose_engine() { GetBridge().DisposeEngine(); }
+SYNTHKIT_FFI_EXPORT void synthkit_ffi_dispose_engine() {
+  GetBridge().DisposeEngine();
+}
 
-int32_t synthkit_ffi_set_master_volume(double volume) {
+SYNTHKIT_FFI_EXPORT int32_t synthkit_ffi_set_master_volume(double volume) {
   return WrapFfiCall([&]() { GetBridge().SetMasterVolume(volume); });
 }
 
-int32_t synthkit_ffi_create_synth(int32_t waveform, double volume,
-                                  int32_t attack_ms, int32_t decay_ms,
-                                  double sustain, int32_t release_ms,
-                                  int32_t filter_enabled, double cutoff_hz) {
+SYNTHKIT_FFI_EXPORT int32_t synthkit_ffi_create_synth(
+    int32_t waveform, double volume, int32_t attack_ms, int32_t decay_ms,
+    double sustain, int32_t release_ms, int32_t filter_enabled,
+    double cutoff_hz) {
   int32_t synth_handle = 0;
   const auto spec =
       ParseSynthSpec(waveform, volume, attack_ms, decay_ms, sustain,
@@ -641,11 +882,10 @@ int32_t synthkit_ffi_create_synth(int32_t waveform, double volume,
   return status == 1 ? synth_handle : 0;
 }
 
-int32_t synthkit_ffi_update_synth(int32_t synth_handle, int32_t waveform,
-                                  double volume, int32_t attack_ms,
-                                  int32_t decay_ms, double sustain,
-                                  int32_t release_ms, int32_t filter_enabled,
-                                  double cutoff_hz) {
+SYNTHKIT_FFI_EXPORT int32_t synthkit_ffi_update_synth(
+    int32_t synth_handle, int32_t waveform, double volume, int32_t attack_ms,
+    int32_t decay_ms, double sustain, int32_t release_ms,
+    int32_t filter_enabled, double cutoff_hz) {
   const auto spec =
       ParseSynthSpec(waveform, volume, attack_ms, decay_ms, sustain,
                      release_ms, filter_enabled, cutoff_hz);
@@ -653,25 +893,26 @@ int32_t synthkit_ffi_update_synth(int32_t synth_handle, int32_t waveform,
       [&]() { GetBridge().UpdateSynth(synth_handle, spec); });
 }
 
-int32_t synthkit_ffi_trigger_note(int32_t synth_handle, double frequency_hz,
-                                  int32_t duration_ms, double velocity,
-                                  int32_t delay_ms) {
+SYNTHKIT_FFI_EXPORT int32_t synthkit_ffi_trigger_note(
+    int32_t synth_handle, double frequency_hz, int32_t duration_ms,
+    double velocity, int32_t delay_ms) {
   return WrapFfiCall([&]() {
     GetBridge().TriggerNote(synth_handle, frequency_hz, duration_ms, velocity,
                             delay_ms);
   });
 }
 
-int32_t synthkit_ffi_cancel_scheduled_notes(int32_t synth_handle) {
+SYNTHKIT_FFI_EXPORT int32_t synthkit_ffi_cancel_scheduled_notes(
+    int32_t synth_handle) {
   return WrapFfiCall(
       [&]() { GetBridge().CancelScheduledNotes(synth_handle); });
 }
 
-int32_t synthkit_ffi_panic() {
+SYNTHKIT_FFI_EXPORT int32_t synthkit_ffi_panic() {
   return WrapFfiCall([&]() { GetBridge().Panic(); });
 }
 
-int32_t synthkit_ffi_dispose_synth(int32_t synth_handle) {
+SYNTHKIT_FFI_EXPORT int32_t synthkit_ffi_dispose_synth(int32_t synth_handle) {
   return WrapFfiCall([&]() { GetBridge().DisposeSynth(synth_handle); });
 }
 

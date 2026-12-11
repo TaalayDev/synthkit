@@ -57,7 +57,10 @@ No extra platform setup is required for iOS, macOS, Windows, or web beyond
 normal Flutter plugin integration.
 
 Android builds now include a native `FFI` library via the Android NDK.
-Make sure your Android toolchain can build CMake-based native targets.
+Make sure your Android toolchain can build CMake-based native targets. For
+Google Play's 16 KB memory page size requirement, build your host app with
+Android Gradle Plugin `8.5.1+`, Android NDK `28.2.13676358` (r28) or newer, and
+uncompressed JNI packaging (`packaging { jniLibs { useLegacyPackaging = false } }`).
 
 For Linux builds, install ALSA development headers first. On Debian or Ubuntu:
 
@@ -386,7 +389,8 @@ Important web note:
 
 ### Android
 
-- Uses a native `AudioTrack`-based synth backend.
+- Uses a native `AudioTrack`-based synth backend compiled into `libsynthkit_android.so`.
+- Configured for 16 KB ELF page alignment (`-Wl,-z,max-page-size=16384`, `-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`, and NDK r28) to comply with Google Play's 16 KB memory page size policy.
 - Good fit for lightweight synthesis and UI sound playback.
 
 ### Windows

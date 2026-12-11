@@ -10,6 +10,17 @@ add_library(
 
 target_compile_features(synthkit_android PRIVATE cxx_std_17)
 
+if(ANDROID)
+  # Ensure 16 KB ELF LOAD segment alignment for Google Play compliance across
+  # all NDK versions (including NDK r27 and older).
+  target_link_options(
+    synthkit_android
+    PRIVATE
+    "-Wl,-z,max-page-size=16384"
+    "-Wl,-z,common-page-size=16384"
+  )
+endif()
+
 find_library(log-lib log)
 
 target_link_libraries(
