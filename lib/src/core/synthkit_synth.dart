@@ -10,6 +10,8 @@ class SynthKitSynth {
   final String id;
   bool _disposed = false;
 
+  bool get isDisposed => _disposed;
+
   SynthKitSynthOptions options;
 
   Future<void> update(SynthKitSynthOptions nextOptions) async {
@@ -25,6 +27,16 @@ class SynthKitSynth {
     Duration delay = Duration.zero,
   }) async {
     _ensureActive();
+    if (duration.isNegative) {
+      throw ArgumentError.value(
+        duration,
+        'duration',
+        'Duration cannot be negative.',
+      );
+    }
+    if (delay.isNegative) {
+      throw ArgumentError.value(delay, 'delay', 'Delay cannot be negative.');
+    }
     await SynthKitPlatform.instance.triggerNote(
       synthId: id,
       frequencyHz: note.frequencyHz,
@@ -45,10 +57,10 @@ class SynthKitSynth {
     if (_disposed) {
       return;
     }
-    await SynthKitPlatform.instance.cancelScheduledNotes(synthId: id);
-    await SynthKitPlatform.instance.disposeSynth(id);
     _disposed = true;
     _engine.unregisterSynth(this);
+    await SynthKitPlatform.instance.cancelScheduledNotes(synthId: id);
+    await SynthKitPlatform.instance.disposeSynth(id);
   }
 
   void _ensureActive() {

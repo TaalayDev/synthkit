@@ -9,6 +9,11 @@ add_library(
 )
 
 target_compile_features(synthkit_android PRIVATE cxx_std_17)
+target_include_directories(
+  synthkit_android
+  PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../../../native"
+)
 
 if(ANDROID)
   # Ensure 16 KB ELF LOAD segment alignment for Google Play compliance across

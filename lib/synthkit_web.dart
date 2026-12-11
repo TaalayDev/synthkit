@@ -1,11 +1,9 @@
-// ignore_for_file: avoid_web_libraries_in_flutter, deprecated_member_use
-
 import 'dart:async';
-import 'dart:html' as html;
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 
 import 'package:flutter_web_plugins/flutter_web_plugins.dart';
+import 'package:web/web.dart' as web;
 
 import 'synthkit_platform_interface.dart';
 import 'src/models/synthkit_types.dart';
@@ -194,7 +192,17 @@ class SynthKitWeb extends SynthKitPlatform {
       return;
     }
 
-    final timer = Timer(delay, playNow);
+    late final Timer timer;
+    timer = Timer(delay, () {
+      final timers = _scheduledTimers[synthId];
+      timers?.remove(timer);
+      if (timers != null && timers.isEmpty) {
+        _scheduledTimers.remove(synthId);
+      }
+      if (_synths.containsKey(synthId)) {
+        playNow();
+      }
+    });
     _scheduledTimers.putIfAbsent(synthId, () => <Timer>[]).add(timer);
   }
 
@@ -249,7 +257,19 @@ class SynthKitWeb extends SynthKitPlatform {
   }
 
   Future<void> _ensureToneLoaded(String url) {
-    return _toneLoadFuture ??= _loadToneScript(url);
+    final existing = _toneLoadFuture;
+    if (existing != null) {
+      return existing;
+    }
+    final future = _loadToneScript(url).catchError((
+      Object error,
+      StackTrace stackTrace,
+    ) {
+      _toneLoadFuture = null;
+      Error.throwWithStackTrace(error, stackTrace);
+    });
+    _toneLoadFuture = future;
+    return future;
   }
 
   Future<void> _loadToneScript(String url) async {
@@ -257,23 +277,30 @@ class SynthKitWeb extends SynthKitPlatform {
       return;
     }
     final completer = Completer<void>();
-    final script = html.ScriptElement()
-      ..src = url
-      ..defer = true
-      ..type = 'text/javascript';
-    script.onError.first.then((_) {
-      if (!completer.isCompleted) {
-        completer.completeError(
-          StateError('Failed to load Tone.js from $url.'),
-        );
-      }
-    });
-    script.onLoad.first.then((_) {
-      if (!completer.isCompleted) {
-        completer.complete();
-      }
-    });
-    html.document.head?.append(script);
+    final script =
+        web.document.createElement('script') as web.HTMLScriptElement
+          ..src = url
+          ..defer = true
+          ..type = 'text/javascript';
+    script.addEventListener(
+      'error',
+      ((web.Event _) {
+        if (!completer.isCompleted) {
+          completer.completeError(
+            StateError('Failed to load Tone.js from $url.'),
+          );
+        }
+      }).toJS,
+    );
+    script.addEventListener(
+      'load',
+      ((web.Event _) {
+        if (!completer.isCompleted) {
+          completer.complete();
+        }
+      }).toJS,
+    );
+    web.document.head?.appendChild(script);
     await completer.future;
   }
 

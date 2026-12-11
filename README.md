@@ -20,11 +20,11 @@ Hosted example: [taalaydev.github.io/synthkit](https://taalaydev.github.io/synth
 
 | Platform | Supported | Backend |
 | --- | --- | --- |
-| Web | Yes | Tone.js loaded at runtime |
-| iOS | Yes | `FFI` + native `AVAudioEngine` synth |
-| macOS | Yes | `FFI` + native `AVAudioEngine` synth |
-| Android | Yes | `FFI` + native `AudioTrack` synth |
-| Windows | Yes | `FFI` + native `waveOut` synth |
+| Web | Yes | Tone.js loaded at runtime (`package:web`, Wasm-ready) |
+| iOS | Yes | `FFI` + polyphonic native `AVAudioEngine` synth |
+| macOS | Yes | `FFI` + polyphonic native `AVAudioEngine` synth |
+| Android | Yes | `FFI` + low-latency `AAudio` (API 27+) / `AudioTrack` fallback synth |
+| Windows | Yes | `FFI` + event-driven `waveOut` synth |
 | Linux | Yes | `FFI` + native ALSA synth |
 
 ## Features
@@ -44,7 +44,7 @@ Add the package to your app:
 
 ```yaml
 dependencies:
-  synthkit: ^0.1.0
+  synthkit: ^0.1.1
 ```
 
 Then install dependencies:
@@ -389,7 +389,7 @@ Important web note:
 
 ### Android
 
-- Uses a native `AudioTrack`-based synth backend compiled into `libsynthkit_android.so`.
+- Uses low-latency native `AAudio` on Android 8.1+ (API 27+) with automatic fallback to `AudioTrack.Builder` on API 24–26, compiled into `libsynthkit_android.so`.
 - Configured for 16 KB ELF page alignment (`-Wl,-z,max-page-size=16384`, `-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`, and NDK r28) to comply with Google Play's 16 KB memory page size policy.
 - Good fit for lightweight synthesis and UI sound playback.
 

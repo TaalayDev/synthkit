@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  dart-and-dsp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze Dart code
+        run: flutter analyze
+
+      - name: Run Flutter unit tests
+        run: flutter test
+
+      - name: Build and run C++ DSP unit tests
+        run: |
+          cmake -S native -B build/native-tests -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build/native-tests
+          ctest --test-dir build/native-tests --output-on-failure
+
+  android-16kb-alignment:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate Android NDK and CMake
+        id: ndk
+        run: |
+          NDK_DIR=$(ls -d "${ANDROID_SDK_ROOT:-$ANDROID_HOME}"/ndk/* | sort -V | tail -n 1)
+          echo "ndk_dir=$NDK_DIR" >> "$GITHUB_OUTPUT"
+          READELF=$(find "$NDK_DIR/toolchains/llvm/prebuilt" -name llvm-readelf | head -n 1)
+          echo "readelf=$READELF" >> "$GITHUB_OUTPUT"
+
+      - name: Build Android native library and verify 16 KB ELF alignment
+        run: |
+          for ABI in arm64-v8a x86_64; do
+            BUILD_DIR="build/android-verify-${ABI}"
+            cmake \
+              -S android/src/main/cpp \
+              -B "$BUILD_DIR" \
+              -DCMAKE_TOOLCHAIN_FILE="${{ steps.ndk.outputs.ndk_dir }}/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="$ABI" \
+              -DANDROID_PLATFORM=android-24 \
+              -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+              -DANDROID_STL=c++_static \
+              -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror" \
+              -DCMAKE_BUILD_TYPE=Release
+            cmake --build "$BUILD_DIR"
+            LOAD_LINES=$("${{ steps.ndk.outputs.readelf }}" -l "$BUILD_DIR/libsynthkit_android.so" | grep "LOAD")
+            echo "$LOAD_LINES"
+            if echo "$LOAD_LINES" | grep -q "0x1000"; then
+              echo "ERROR: Found 4 KB aligned LOAD segment in $ABI"
+              exit 1
+            fi
+            if ! echo "$LOAD_LINES" | grep -q "0x4000"; then
+              echo "ERROR: Missing 16 KB (0x4000) aligned LOAD segment in $ABI"
+              exit 1
+            fi
+          done

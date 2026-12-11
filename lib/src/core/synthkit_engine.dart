@@ -27,6 +27,9 @@ class SynthKitEngine {
     if (_initialized) {
       return;
     }
+    if (!bpm.isFinite || bpm <= 0) {
+      throw ArgumentError.value(bpm, 'bpm', 'BPM must be greater than zero.');
+    }
     _masterVolume = masterVolume.clamp(0.0, 1.0).toDouble();
     await SynthKitPlatform.instance.initialize(
       masterVolume: _masterVolume,
@@ -73,6 +76,7 @@ class SynthKitEngine {
 
   void unregisterSynth(SynthKitSynth synth) {
     _synths.remove(synth);
+    transport.removeSynthFromSequence(synth);
   }
 
   void _ensureInitialized() {

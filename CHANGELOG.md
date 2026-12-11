@@ -1,3 +1,13 @@
+## 0.1.1
+
+- Added Google Play 16 KB memory page size compliance on Android (`-Wl,-z,max-page-size=16384`, `-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`, NDK `28.2.13676358`, `c++_static`, and `useLegacyPackaging = false`).
+- Added dynamic low-latency `AAudio` playback on Android API 27+ with automatic `AudioTrack.Builder` fallback on API 24–26 and disconnect recovery.
+- Extracted shared C++17 DSP core (`native/synthkit_dsp.hpp`) for Android, Linux, and Windows with click-free ADSR release, PolyBLEP anti-aliased oscillators, soft-knee clipping, and a zero-allocation 32-voice pool.
+- Upgraded iOS and macOS Swift backends to 32-voice polyphony with PolyBLEP oscillators, soft-knee clipping, thread-safe FFI synchronization, audio interruption/configuration-change recovery, and bundled privacy manifests.
+- Upgraded Windows `waveOut` backend to event-driven `CALLBACK_EVENT` with clean teardown.
+- Migrated Web backend from deprecated `dart:html` to `package:web` for Flutter WebAssembly (`--wasm`) compatibility and fixed scheduled timer leaks.
+- Fixed `SynthKitTransport.setBpm()` elapsed-beat drift across tempo changes and automatic pruning of disposed synths.
+
 ## 0.1.0
 
 - Migrated iOS, macOS, Android, Linux, and Windows native backends to `FFI`.

@@ -87,7 +87,7 @@ class _RootState extends State<_Root> {
       }
       await fn();
     } catch (e) {
-      print(e);
+      debugPrint('$e');
       _setStatus('Error: $e');
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -169,7 +169,7 @@ class _SideNav extends StatelessWidget {
                   decoration: BoxDecoration(
                     color: SK.neonDim,
                     borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: SK.neon.withOpacity(0.4)),
+                    border: Border.all(color: SK.neon.withValues(alpha: 0.4)),
                   ),
                   child: const Icon(Icons.graphic_eq, color: SK.neon, size: 16),
                 ),
@@ -242,7 +242,7 @@ class _SideNav extends StatelessWidget {
                         shape: BoxShape.circle,
                         boxShadow: [
                           BoxShadow(
-                            color: (busy ? SK.amber : SK.neon).withOpacity(0.6),
+                            color: (busy ? SK.amber : SK.neon).withValues(alpha: 0.6),
                             blurRadius: 4,
                           ),
                         ],
@@ -279,7 +279,7 @@ class _SideNav extends StatelessWidget {
                     decoration: BoxDecoration(
                       color: SK.purpleDim,
                       borderRadius: BorderRadius.circular(4),
-                      border: Border.all(color: SK.purple.withOpacity(0.3)),
+                      border: Border.all(color: SK.purple.withValues(alpha: 0.3)),
                     ),
                     child: Text(
                       backend!,
@@ -332,7 +332,7 @@ class _NavItem extends StatelessWidget {
           color: selected ? SK.neonDim : Colors.transparent,
           borderRadius: BorderRadius.circular(8),
           border: Border.all(
-            color: selected ? SK.neon.withOpacity(0.3) : Colors.transparent,
+            color: selected ? SK.neon.withValues(alpha: 0.3) : Colors.transparent,
           ),
         ),
         child: Row(
@@ -500,17 +500,17 @@ class _LandingPage extends StatelessWidget {
                 ),
                 const SizedBox(height: 52),
 
-                _H2('Platform Support'),
+                _h2('Platform Support'),
                 const SizedBox(height: 16),
                 const _PlatformTable(),
                 const SizedBox(height: 52),
 
-                _H2('Examples'),
+                _h2('Examples'),
                 const SizedBox(height: 16),
                 _ExGrid(onNavigate: onNavigate),
                 const SizedBox(height: 52),
 
-                _H2('Quick Start'),
+                _h2('Quick Start'),
                 const SizedBox(height: 16),
                 const _CodeCard(
                   code: r'''import 'package:synthkit/synthkit.dart';
@@ -597,7 +597,7 @@ class _HeroBannerState extends State<_HeroBanner>
                 color: SK.neon,
                 shape: BoxShape.circle,
                 boxShadow: [
-                  BoxShadow(color: SK.neon.withOpacity(0.7), blurRadius: 8),
+                  BoxShadow(color: SK.neon.withValues(alpha: 0.7), blurRadius: 8),
                 ],
               ),
             ),
@@ -640,7 +640,7 @@ class _HeroBannerState extends State<_HeroBanner>
               height: 72,
               child: AnimatedBuilder(
                 animation: _ctrl,
-                builder: (_, __) => CustomPaint(
+                builder: (_, _) => CustomPaint(
                   painter: _WavePainter(_ctrl.value, w),
                   size: Size(w, 72),
                 ),
@@ -663,13 +663,13 @@ class _WavePainter extends CustomPainter {
     if (size.width <= 0 || size.height <= 0 || w <= 0) return;
 
     final line = Paint()
-      ..color = SK.neon.withOpacity(0.9)
+      ..color = SK.neon.withValues(alpha: 0.9)
       ..strokeWidth = 1.5
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round;
 
     final glow = Paint()
-      ..color = SK.neon.withOpacity(0.15)
+      ..color = SK.neon.withValues(alpha: 0.15)
       ..strokeWidth = 9
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round;
@@ -718,16 +718,16 @@ class _Pill extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
       decoration: BoxDecoration(
-        color: color.withOpacity(0.08),
+        color: color.withValues(alpha: 0.08),
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: color.withOpacity(0.3)),
+        border: Border.all(color: color.withValues(alpha: 0.3)),
       ),
       child: Text(label, style: TextStyle(color: color, fontSize: 12)),
     );
   }
 }
 
-Widget _H2(String t) => Text(
+Widget _h2(String t) => Text(
   t,
   style: const TextStyle(
     color: SK.text,
@@ -797,7 +797,7 @@ class _PlatformTable extends StatelessWidget {
                     color: r.$3 ? SK.neonDim : SK.roseDim,
                     borderRadius: BorderRadius.circular(4),
                     border: Border.all(
-                      color: (r.$3 ? SK.neon : SK.rose).withOpacity(0.3),
+                      color: (r.$3 ? SK.neon : SK.rose).withValues(alpha: 0.3),
                     ),
                   ),
                   child: Text(
@@ -899,7 +899,7 @@ class _ExCardState extends State<_ExCard> {
             color: _h ? SK.cardHover : SK.card,
             borderRadius: BorderRadius.circular(12),
             border: Border.all(
-              color: _h ? widget.color.withOpacity(0.4) : SK.border,
+              color: _h ? widget.color.withValues(alpha: 0.4) : SK.border,
             ),
           ),
           child: Row(
@@ -908,9 +908,9 @@ class _ExCardState extends State<_ExCard> {
                 width: 44,
                 height: 44,
                 decoration: BoxDecoration(
-                  color: widget.color.withOpacity(0.1),
+                  color: widget.color.withValues(alpha: 0.1),
                   borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: widget.color.withOpacity(0.25)),
+                  border: Border.all(color: widget.color.withValues(alpha: 0.25)),
                 ),
                 child: Icon(widget.icon, color: widget.color, size: 20),
               ),
@@ -1007,7 +1007,7 @@ class _CodeCard extends StatelessWidget {
     width: 10,
     height: 10,
     decoration: BoxDecoration(
-      color: c.withOpacity(0.7),
+      color: c.withValues(alpha: 0.7),
       shape: BoxShape.circle,
     ),
   );
@@ -1233,7 +1233,7 @@ class _BasicPageState extends State<BasicPage> {
             ],
           ),
           const SizedBox(height: 24),
-          _Label('PATTERN NOTES'),
+          _label('PATTERN NOTES'),
           const SizedBox(height: 10),
           Row(
             children: ['A3', 'C4', 'E4', 'G4']
@@ -1245,7 +1245,7 @@ class _BasicPageState extends State<BasicPage> {
                       decoration: BoxDecoration(
                         color: SK.card,
                         borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: SK.neon.withOpacity(0.2)),
+                        border: Border.all(color: SK.neon.withValues(alpha: 0.2)),
                       ),
                       child: Text(
                         n,
@@ -1263,7 +1263,7 @@ class _BasicPageState extends State<BasicPage> {
                 .toList(),
           ),
           const SizedBox(height: 24),
-          _Label('CONTROLS'),
+          _label('CONTROLS'),
           const SizedBox(height: 12),
           _Btn(
             label: 'Play One-Shot  C4',
@@ -1565,7 +1565,7 @@ class _SoundTileState extends State<_SoundTile>
               color: _h ? SK.cardHover : SK.card,
               borderRadius: BorderRadius.circular(10),
               border: Border.all(
-                color: _h ? widget.color.withOpacity(0.4) : SK.border,
+                color: _h ? widget.color.withValues(alpha: 0.4) : SK.border,
               ),
             ),
             child: Column(
@@ -1574,7 +1574,7 @@ class _SoundTileState extends State<_SoundTile>
                 Container(
                   padding: const EdgeInsets.all(8),
                   decoration: BoxDecoration(
-                    color: widget.color.withOpacity(0.1),
+                    color: widget.color.withValues(alpha: 0.1),
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Icon(widget.icon, color: widget.color, size: 18),
@@ -1821,7 +1821,7 @@ class _LofiPageState extends State<LofiPage>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _Label('SYNTH LAYERS'),
+          _label('SYNTH LAYERS'),
           const SizedBox(height: 10),
           ...layers.map(
             (l) => Padding(
@@ -1880,7 +1880,7 @@ class _LofiPageState extends State<LofiPage>
             ),
           ),
           const SizedBox(height: 24),
-          _Label('CHORD PROGRESSION'),
+          _label('CHORD PROGRESSION'),
           const SizedBox(height: 10),
           Row(
             children: chords
@@ -1937,25 +1937,25 @@ class _LofiPageState extends State<LofiPage>
             onTap: _toggle,
             child: AnimatedBuilder(
               animation: _pulse,
-              builder: (_, __) {
+              builder: (_, _) {
                 final g = _playing ? (_pulse.value * 0.3 + 0.1) : 0.0;
                 return AnimatedContainer(
                   duration: const Duration(milliseconds: 200),
                   width: double.infinity,
                   padding: const EdgeInsets.symmetric(vertical: 18),
                   decoration: BoxDecoration(
-                    color: _playing ? SK.purple.withOpacity(0.12) : SK.card,
+                    color: _playing ? SK.purple.withValues(alpha: 0.12) : SK.card,
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(
                       color: _playing
-                          ? SK.purple.withOpacity(0.5 + g)
+                          ? SK.purple.withValues(alpha: 0.5 + g)
                           : SK.borderBright,
                       width: 1.5,
                     ),
                     boxShadow: _playing
                         ? [
                             BoxShadow(
-                              color: SK.purple.withOpacity(g * 0.5),
+                              color: SK.purple.withValues(alpha: g * 0.5),
                               blurRadius: 24,
                               spreadRadius: 2,
                             ),
@@ -2032,9 +2032,9 @@ class _ExPage extends StatelessWidget {
                       width: 40,
                       height: 40,
                       decoration: BoxDecoration(
-                        color: color.withOpacity(0.1),
+                        color: color.withValues(alpha: 0.1),
                         borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: color.withOpacity(0.25)),
+                        border: Border.all(color: color.withValues(alpha: 0.25)),
                       ),
                       child: Icon(icon, color: color, size: 20),
                     ),
@@ -2125,7 +2125,7 @@ class _PropGrid extends StatelessWidget {
   }
 }
 
-Widget _Label(String t) => Text(
+Widget _label(String t) => Text(
   t,
   style: const TextStyle(color: SK.textMuted, fontSize: 10, letterSpacing: 2),
 );
@@ -2162,10 +2162,10 @@ class _BtnState extends State<_Btn> {
           decoration: BoxDecoration(
             color: widget.ghost
                 ? Colors.transparent
-                : widget.color.withOpacity(_h ? 0.18 : 0.1),
+                : widget.color.withValues(alpha: _h ? 0.18 : 0.1),
             borderRadius: BorderRadius.circular(8),
             border: Border.all(
-              color: widget.color.withOpacity(widget.ghost ? 0.4 : 0.3),
+              color: widget.color.withValues(alpha: widget.ghost ? 0.4 : 0.3),
             ),
           ),
           child: Row(

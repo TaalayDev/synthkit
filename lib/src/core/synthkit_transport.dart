@@ -9,7 +9,8 @@ class SynthKitTransport {
   late SynthKitClock _clock;
   bool _attached = false;
   bool _running = false;
-  Duration? _startedAt;
+  Duration? _segmentStartedAt;
+  double _accumulatedBeats = 0;
   double _bpm = 120;
 
   final List<_ScheduledNote> _sequence = <_ScheduledNote>[];
@@ -21,6 +22,9 @@ class SynthKitTransport {
     if (_attached) {
       return;
     }
+    if (!bpm.isFinite || bpm <= 0) {
+      throw ArgumentError.value(bpm, 'bpm', 'BPM must be greater than zero.');
+    }
     _clock = clock;
     _bpm = bpm;
     _attached = true;
@@ -28,14 +32,17 @@ class SynthKitTransport {
 
   Future<void> setBpm(double bpm) async {
     _ensureAttached();
-    if (bpm <= 0) {
+    if (!bpm.isFinite || bpm <= 0) {
       throw ArgumentError.value(bpm, 'bpm', 'BPM must be greater than zero.');
     }
-    final elapsedBeats = _running ? _elapsedBeats : 0.0;
+    if (_running) {
+      _accumulatedBeats = _elapsedBeats;
+      _segmentStartedAt = _clock.now();
+    }
     _bpm = bpm;
     if (_running) {
       await SynthKitPlatform.instance.cancelScheduledNotes();
-      await _scheduleFromBeat(elapsedBeats);
+      await _scheduleFromBeat(_accumulatedBeats);
     }
   }
 
@@ -45,7 +52,8 @@ class SynthKitTransport {
       return;
     }
     _running = true;
-    _startedAt = _clock.now();
+    _accumulatedBeats = 0;
+    _segmentStartedAt = _clock.now();
     await SynthKitPlatform.instance.cancelScheduledNotes();
     await _scheduleFromBeat(0);
   }
@@ -55,7 +63,8 @@ class SynthKitTransport {
       return;
     }
     _running = false;
-    _startedAt = null;
+    _accumulatedBeats = 0;
+    _segmentStartedAt = null;
     await SynthKitPlatform.instance.cancelScheduledNotes();
     await SynthKitPlatform.instance.panic();
     if (clearSequence) {
@@ -69,8 +78,12 @@ class SynthKitTransport {
   }
 
   Future<void> unscheduleSynth(SynthKitSynth synth) async {
-    _sequence.removeWhere((event) => event.synth == synth);
+    removeSynthFromSequence(synth);
     await SynthKitPlatform.instance.cancelScheduledNotes(synthId: synth.id);
+  }
+
+  void removeSynthFromSequence(SynthKitSynth synth) {
+    _sequence.removeWhere((event) => event.synth == synth);
   }
 
   Future<void> schedule({
@@ -81,10 +94,13 @@ class SynthKitTransport {
     double velocity = 1,
   }) async {
     _ensureAttached();
-    if (beat < 0) {
+    if (synth.isDisposed) {
+      throw StateError('SynthKitSynth ${synth.id} has already been disposed.');
+    }
+    if (!beat.isFinite || beat < 0) {
       throw ArgumentError.value(beat, 'beat', 'Beat cannot be negative.');
     }
-    if (durationBeats <= 0) {
+    if (!durationBeats.isFinite || durationBeats <= 0) {
       throw ArgumentError.value(
         durationBeats,
         'durationBeats',
@@ -118,6 +134,7 @@ class SynthKitTransport {
   }
 
   Future<void> _scheduleFromBeat(double elapsedBeats) async {
+    _sequence.removeWhere((event) => event.synth.isDisposed);
     for (final note in _sequence) {
       final beatOffset = note.beat - elapsedBeats;
       if (beatOffset < 0) {
@@ -138,14 +155,13 @@ class SynthKitTransport {
   }
 
   double get _elapsedBeats {
-    final startedAt = _startedAt;
-    if (!_running || startedAt == null) {
+    final segmentStartedAt = _segmentStartedAt;
+    if (!_running || segmentStartedAt == null) {
       return 0;
     }
-    final elapsed = _clock.now() - startedAt;
-    return elapsed.inMicroseconds /
-        (Duration.microsecondsPerSecond * 60) *
-        _bpm;
+    final elapsed = _clock.now() - segmentStartedAt;
+    return _accumulatedBeats +
+        (elapsed.inMicroseconds / (Duration.microsecondsPerSecond * 60) * _bpm);
   }
 
   void _ensureAttached() {

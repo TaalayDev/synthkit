@@ -1,163 +1,41 @@
+#include <aaudio/AAudio.h>
+#include <android/api-level.h>
+#include <dlfcn.h>
 #include <jni.h>
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <cmath>
 #include <condition_variable>
 #include <cstdint>
-#include <cstring>
-#include <memory>
 #include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <unordered_map>
-#include <utility>
 #include <vector>
+
+#include "synthkit_dsp.hpp"
 
 namespace {
 
-constexpr int kSampleRate = 44100;
-constexpr int kChannels = 2;
+using synthkit::dsp::kChannels;
+using synthkit::dsp::kDefaultSampleRate;
+using synthkit::dsp::ParseSynthSpec;
+using synthkit::dsp::SynthCore;
+using synthkit::dsp::SynthSpec;
+
 constexpr size_t kBufferFrames = 256;
-constexpr double kPi = 3.14159265358979323846;
 
 // Verified Android SDK constants (API 24+).
-constexpr jint kAudioUsageMedia = 1;           // AudioAttributes.USAGE_MEDIA
-constexpr jint kAudioContentTypeMusic = 2;     // AudioAttributes.CONTENT_TYPE_MUSIC
-constexpr jint kChannelOutStereo = 12;         // AudioFormat.CHANNEL_OUT_STEREO
-constexpr jint kEncodingPcm16Bit = 2;          // AudioFormat.ENCODING_PCM_16BIT
-constexpr jint kAudioTrackModeStream = 1;      // AudioTrack.MODE_STREAM
+constexpr jint kAudioUsageMedia = 1;             // AudioAttributes.USAGE_MEDIA
+constexpr jint kAudioContentTypeMusic = 2;       // AudioAttributes.CONTENT_TYPE_MUSIC
+constexpr jint kChannelOutStereo = 12;           // AudioFormat.CHANNEL_OUT_STEREO
+constexpr jint kEncodingPcm16Bit = 2;            // AudioFormat.ENCODING_PCM_16BIT
+constexpr jint kAudioTrackModeStream = 1;        // AudioTrack.MODE_STREAM
 constexpr jint kAudioTrackStateInitialized = 1;  // AudioTrack.STATE_INITIALIZED
-constexpr jint kAudioTrackWriteBlocking = 0;   // AudioTrack.WRITE_BLOCKING
+constexpr jint kAudioTrackWriteBlocking = 0;     // AudioTrack.WRITE_BLOCKING
 
 JavaVM* g_jvm = nullptr;
 thread_local std::string g_last_error;
-
-struct EnvelopeSpec {
-  int attack_ms = 10;
-  int decay_ms = 120;
-  double sustain = 0.75;
-  int release_ms = 240;
-};
-
-struct FilterSpec {
-  bool enabled = false;
-  double cutoff_hz = 1800.0;
-};
-
-struct SynthSpec {
-  std::string waveform = "sine";
-  double volume = 0.8;
-  EnvelopeSpec envelope;
-  FilterSpec filter;
-};
-
-struct ScheduledNote {
-  int32_t synth_handle = 0;
-  SynthSpec spec;
-  double frequency_hz = 440.0;
-  int duration_ms = 500;
-  double velocity = 1.0;
-  std::chrono::steady_clock::time_point due_at;
-};
-
-class Voice {
- public:
-  Voice(const SynthSpec& spec, double frequency_hz, int duration_ms,
-        double velocity)
-      : waveform_(spec.waveform),
-        filter_enabled_(spec.filter.enabled),
-        cutoff_hz_(std::max(10.0, spec.filter.cutoff_hz)),
-        attack_s_(std::max(spec.envelope.attack_ms / 1000.0, 0.0)),
-        decay_s_(std::max(spec.envelope.decay_ms / 1000.0, 0.0)),
-        sustain_(std::clamp(spec.envelope.sustain, 0.0, 1.0)),
-        release_s_(std::max(spec.envelope.release_ms / 1000.0, 0.0)),
-        note_duration_s_(std::max(duration_ms / 1000.0, 0.001)),
-        total_duration_s_(note_duration_s_ + std::max(release_s_, 0.001)),
-        frequency_hz_(frequency_hz),
-        amplitude_(std::clamp(velocity, 0.0, 1.0) *
-                   std::clamp(spec.volume, 0.0, 1.0)) {
-    if (filter_enabled_) {
-      const double dt = 1.0 / static_cast<double>(kSampleRate);
-      const double rc = 1.0 / (2.0 * kPi * cutoff_hz_);
-      lowpass_alpha_ = dt / (rc + dt);
-    }
-  }
-
-  double NextSample() {
-    const double envelope = EnvelopeAt(elapsed_s_);
-    double oscillator = 0.0;
-    if (waveform_ == "square") {
-      oscillator = phase_ < 0.5 ? 1.0 : -1.0;
-    } else if (waveform_ == "triangle") {
-      oscillator = 1.0 - 4.0 * std::abs(phase_ - 0.5);
-    } else if (waveform_ == "sawtooth") {
-      oscillator = (2.0 * phase_) - 1.0;
-    } else {
-      oscillator = std::sin(phase_ * 2.0 * kPi);
-    }
-
-    const double dry = oscillator * envelope * amplitude_;
-    double wet = dry;
-    if (filter_enabled_) {
-      filter_state_ += lowpass_alpha_ * (dry - filter_state_);
-      wet = filter_state_;
-    }
-
-    phase_ += frequency_hz_ / static_cast<double>(kSampleRate);
-    if (phase_ >= 1.0) {
-      phase_ -= std::floor(phase_);
-    }
-    elapsed_s_ += 1.0 / static_cast<double>(kSampleRate);
-    return wet;
-  }
-
-  bool IsFinished() const { return elapsed_s_ >= total_duration_s_; }
-
- private:
-  double EnvelopeAt(double seconds) const {
-    if (attack_s_ > 0.0 && seconds < attack_s_) {
-      return seconds / attack_s_;
-    }
-
-    const double decay_start = attack_s_;
-    const double decay_end = decay_start + decay_s_;
-    if (decay_s_ > 0.0 && seconds < decay_end) {
-      const double progress = (seconds - decay_start) / decay_s_;
-      return 1.0 - ((1.0 - sustain_) * progress);
-    }
-
-    if (seconds < note_duration_s_) {
-      return sustain_;
-    }
-
-    if (release_s_ > 0.0 && seconds < total_duration_s_) {
-      const double progress = (seconds - note_duration_s_) / release_s_;
-      return sustain_ * (1.0 - std::clamp(progress, 0.0, 1.0));
-    }
-
-    return 0.0;
-  }
-
-  std::string waveform_;
-  bool filter_enabled_ = false;
-  double cutoff_hz_ = 1800.0;
-  double attack_s_ = 0.0;
-  double decay_s_ = 0.0;
-  double sustain_ = 0.75;
-  double release_s_ = 0.0;
-  double note_duration_s_ = 0.1;
-  double total_duration_s_ = 0.2;
-  double frequency_hz_ = 440.0;
-  double amplitude_ = 0.8;
-  double elapsed_s_ = 0.0;
-  double phase_ = 0.0;
-  double filter_state_ = 0.0;
-  double lowpass_alpha_ = 1.0;
-};
 
 class ScopedEnv {
  public:
@@ -211,6 +89,264 @@ class ScopedLocalRef {
   T ref_ = nullptr;
 };
 
+// Dynamic AAudio loader so minSdk=24 builds have no link-time dependency on
+// libaaudio.so while API 27+ devices get low-latency native audio without JNI
+// in the render path.
+struct AAudioApi {
+  using CreateStreamBuilderFn = aaudio_result_t (*)(AAudioStreamBuilder**);
+  using SetDirectionFn = void (*)(AAudioStreamBuilder*, aaudio_direction_t);
+  using SetFormatFn = void (*)(AAudioStreamBuilder*, aaudio_format_t);
+  using SetChannelCountFn = void (*)(AAudioStreamBuilder*, int32_t);
+  using SetSharingModeFn = void (*)(AAudioStreamBuilder*, aaudio_sharing_mode_t);
+  using SetPerformanceModeFn = void (*)(AAudioStreamBuilder*,
+                                        aaudio_performance_mode_t);
+  using SetUsageFn = void (*)(AAudioStreamBuilder*, aaudio_usage_t);
+  using SetContentTypeFn = void (*)(AAudioStreamBuilder*,
+                                    aaudio_content_type_t);
+  using SetDataCallbackFn = void (*)(AAudioStreamBuilder*,
+                                     AAudioStream_dataCallback, void*);
+  using SetErrorCallbackFn = void (*)(AAudioStreamBuilder*,
+                                      AAudioStream_errorCallback, void*);
+  using OpenStreamFn = aaudio_result_t (*)(AAudioStreamBuilder*,
+                                           AAudioStream**);
+  using DeleteBuilderFn = aaudio_result_t (*)(AAudioStreamBuilder*);
+  using RequestStartFn = aaudio_result_t (*)(AAudioStream*);
+  using RequestStopFn = aaudio_result_t (*)(AAudioStream*);
+  using CloseStreamFn = aaudio_result_t (*)(AAudioStream*);
+  using GetSampleRateFn = int32_t (*)(AAudioStream*);
+  using GetChannelCountFn = int32_t (*)(AAudioStream*);
+
+  void* library = nullptr;
+  CreateStreamBuilderFn create_stream_builder = nullptr;
+  SetDirectionFn set_direction = nullptr;
+  SetFormatFn set_format = nullptr;
+  SetChannelCountFn set_channel_count = nullptr;
+  SetSharingModeFn set_sharing_mode = nullptr;
+  SetPerformanceModeFn set_performance_mode = nullptr;
+  SetUsageFn set_usage = nullptr;
+  SetContentTypeFn set_content_type = nullptr;
+  SetDataCallbackFn set_data_callback = nullptr;
+  SetErrorCallbackFn set_error_callback = nullptr;
+  OpenStreamFn open_stream = nullptr;
+  DeleteBuilderFn delete_builder = nullptr;
+  RequestStartFn request_start = nullptr;
+  RequestStopFn request_stop = nullptr;
+  CloseStreamFn close_stream = nullptr;
+  GetSampleRateFn get_sample_rate = nullptr;
+  GetChannelCountFn get_channel_count = nullptr;
+
+  bool Load() {
+    if (library != nullptr) {
+      return true;
+    }
+    if (android_get_device_api_level() < 27) {
+      return false;
+    }
+    library = dlopen("libaaudio.so", RTLD_NOW);
+    if (library == nullptr) {
+      return false;
+    }
+
+    auto resolve = [&](auto& target, const char* name) {
+      target = reinterpret_cast<std::remove_reference_t<decltype(target)>>(
+          dlsym(library, name));
+      return target != nullptr;
+    };
+
+    const bool ok =
+        resolve(create_stream_builder, "AAudio_createStreamBuilder") &&
+        resolve(set_direction, "AAudioStreamBuilder_setDirection") &&
+        resolve(set_format, "AAudioStreamBuilder_setFormat") &&
+        resolve(set_channel_count, "AAudioStreamBuilder_setChannelCount") &&
+        resolve(set_sharing_mode, "AAudioStreamBuilder_setSharingMode") &&
+        resolve(set_performance_mode, "AAudioStreamBuilder_setPerformanceMode") &&
+        resolve(set_data_callback, "AAudioStreamBuilder_setDataCallback") &&
+        resolve(set_error_callback, "AAudioStreamBuilder_setErrorCallback") &&
+        resolve(open_stream, "AAudioStreamBuilder_openStream") &&
+        resolve(delete_builder, "AAudioStreamBuilder_delete") &&
+        resolve(request_start, "AAudioStream_requestStart") &&
+        resolve(request_stop, "AAudioStream_requestStop") &&
+        resolve(close_stream, "AAudioStream_close") &&
+        resolve(get_sample_rate, "AAudioStream_getSampleRate") &&
+        resolve(get_channel_count, "AAudioStream_getChannelCount");
+
+    // Optional API 28+ media attributes.
+    resolve(set_usage, "AAudioStreamBuilder_setUsage");
+    resolve(set_content_type, "AAudioStreamBuilder_setContentType");
+
+    if (!ok) {
+      Unload();
+      return false;
+    }
+    return true;
+  }
+
+  void Unload() {
+    if (library != nullptr) {
+      dlclose(library);
+      library = nullptr;
+    }
+  }
+};
+
+class AAudioOutput {
+ public:
+  explicit AAudioOutput(SynthCore* core) : core_(core) {}
+
+  ~AAudioOutput() { Close(); }
+
+  bool Open() {
+    if (!api_.Load()) {
+      return false;
+    }
+    active_.store(true, std::memory_order_release);
+    if (!OpenStream()) {
+      active_.store(false, std::memory_order_release);
+      return false;
+    }
+    recovery_running_ = true;
+    recovery_thread_ = std::thread([this]() { RecoveryLoop(); });
+    return true;
+  }
+
+  void Close() {
+    active_.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(recovery_mutex_);
+      recovery_running_ = false;
+      restart_requested_ = false;
+    }
+    recovery_cv_.notify_all();
+    if (recovery_thread_.joinable()) {
+      recovery_thread_.join();
+    }
+    CloseStream();
+  }
+
+ private:
+  bool OpenStream() {
+    AAudioStreamBuilder* builder = nullptr;
+    if (api_.create_stream_builder(&builder) != AAUDIO_OK ||
+        builder == nullptr) {
+      return false;
+    }
+
+    api_.set_direction(builder, AAUDIO_DIRECTION_OUTPUT);
+    api_.set_format(builder, AAUDIO_FORMAT_PCM_I16);
+    api_.set_channel_count(builder, kChannels);
+    api_.set_sharing_mode(builder, AAUDIO_SHARING_MODE_SHARED);
+    api_.set_performance_mode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    if (api_.set_usage != nullptr) {
+      api_.set_usage(builder, AAUDIO_USAGE_MEDIA);
+    }
+    if (api_.set_content_type != nullptr) {
+      api_.set_content_type(builder, AAUDIO_CONTENT_TYPE_MUSIC);
+    }
+    api_.set_data_callback(builder, &AAudioOutput::DataCallback, this);
+    api_.set_error_callback(builder, &AAudioOutput::ErrorCallback, this);
+
+    AAudioStream* stream = nullptr;
+    const aaudio_result_t open_result = api_.open_stream(builder, &stream);
+    api_.delete_builder(builder);
+
+    if (open_result != AAUDIO_OK || stream == nullptr) {
+      return false;
+    }
+
+    const int32_t channel_count = api_.get_channel_count(stream);
+    const int32_t sample_rate = api_.get_sample_rate(stream);
+    if (channel_count != kChannels || sample_rate <= 0) {
+      api_.close_stream(stream);
+      return false;
+    }
+
+    core_->SetSampleRate(sample_rate);
+    {
+      std::lock_guard<std::mutex> lock(stream_mutex_);
+      stream_ = stream;
+    }
+
+    if (api_.request_start(stream) != AAUDIO_OK) {
+      CloseStream();
+      return false;
+    }
+    return true;
+  }
+
+  void CloseStream() {
+    AAudioStream* stream = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(stream_mutex_);
+      stream = stream_;
+      stream_ = nullptr;
+    }
+    if (stream != nullptr) {
+      api_.request_stop(stream);
+      api_.close_stream(stream);
+    }
+  }
+
+  void RecoveryLoop() {
+    std::unique_lock<std::mutex> lock(recovery_mutex_);
+    while (recovery_running_) {
+      recovery_cv_.wait(
+          lock, [&] { return !recovery_running_ || restart_requested_; });
+      if (!recovery_running_) {
+        break;
+      }
+      restart_requested_ = false;
+      lock.unlock();
+
+      CloseStream();
+      if (active_.load(std::memory_order_acquire)) {
+        (void)OpenStream();
+      }
+
+      lock.lock();
+    }
+  }
+
+  static aaudio_data_callback_result_t DataCallback(AAudioStream* /*stream*/,
+                                                    void* user_data,
+                                                    void* audio_data,
+                                                    int32_t num_frames) {
+    auto* self = static_cast<AAudioOutput*>(user_data);
+    if (self == nullptr || !self->active_.load(std::memory_order_acquire)) {
+      return AAUDIO_CALLBACK_RESULT_STOP;
+    }
+    if (audio_data != nullptr && num_frames > 0) {
+      self->core_->FillStereoBuffer(static_cast<int16_t*>(audio_data),
+                                    static_cast<size_t>(num_frames));
+    }
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+  }
+
+  static void ErrorCallback(AAudioStream* /*stream*/, void* user_data,
+                            aaudio_result_t error) {
+    auto* self = static_cast<AAudioOutput*>(user_data);
+    if (self == nullptr || error != AAUDIO_ERROR_DISCONNECTED ||
+        !self->active_.load(std::memory_order_acquire)) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(self->recovery_mutex_);
+      self->restart_requested_ = true;
+    }
+    self->recovery_cv_.notify_all();
+  }
+
+  SynthCore* core_ = nullptr;
+  AAudioApi api_;
+  std::atomic<bool> active_{false};
+  std::mutex stream_mutex_;
+  AAudioStream* stream_ = nullptr;
+  std::mutex recovery_mutex_;
+  std::condition_variable recovery_cv_;
+  bool recovery_running_ = false;
+  bool restart_requested_ = false;
+  std::thread recovery_thread_;
+};
+
 class AudioTrackBridge {
  public:
   AudioTrackBridge() = default;
@@ -236,7 +372,7 @@ class AudioTrackBridge {
           reinterpret_cast<jclass>(env->NewGlobalRef(local_track_class.get()));
 
       const jint min_buffer_size = env->CallStaticIntMethod(
-          audio_track_class_, GetMinBufferSize(env), kSampleRate,
+          audio_track_class_, GetMinBufferSize(env), kDefaultSampleRate,
           kChannelOutStereo, kEncodingPcm16Bit);
       CheckException(env, "AudioTrack.getMinBufferSize() failed.");
       if (min_buffer_size <= 0) {
@@ -306,9 +442,8 @@ class AudioTrackBridge {
           env, env->NewObject(format_builder_class.get(), format_ctor));
       CheckException(env, "Failed to create AudioFormat.Builder.");
       ScopedLocalRef<jobject> format_builder_rate(
-          env,
-          env->CallObjectMethod(format_builder.get(), set_sample_rate,
-                                kSampleRate));
+          env, env->CallObjectMethod(format_builder.get(), set_sample_rate,
+                                     kDefaultSampleRate));
       CheckException(env, "AudioFormat.Builder.setSampleRate() failed.");
       ScopedLocalRef<jobject> format_builder_mask(
           env, env->CallObjectMethod(format_builder_rate.get(),
@@ -374,7 +509,6 @@ class AudioTrackBridge {
 
       audio_track_ = env->NewGlobalRef(local_track.get());
 
-      // Pre-resolve method IDs before starting playback/render thread.
       (void)GetWrite(env);
       (void)GetPause(env);
       (void)GetStop(env);
@@ -395,8 +529,6 @@ class AudioTrackBridge {
     }
   }
 
-  // Signals AudioTrack to pause/stop so any blocking write() returns promptly
-  // before the render thread is joined.
   void RequestStop() {
     if (audio_track_ == nullptr) {
       return;
@@ -552,34 +684,6 @@ class AudioTrackBridge {
   jmethodID write_ = nullptr;
 };
 
-SynthSpec ParseSynthSpec(int waveform, double volume, int attack_ms,
-                         int decay_ms, double sustain, int release_ms,
-                         int filter_enabled, double cutoff_hz) {
-  SynthSpec spec;
-  switch (waveform) {
-    case 1:
-      spec.waveform = "square";
-      break;
-    case 2:
-      spec.waveform = "triangle";
-      break;
-    case 3:
-      spec.waveform = "sawtooth";
-      break;
-    default:
-      spec.waveform = "sine";
-      break;
-  }
-  spec.volume = volume;
-  spec.envelope.attack_ms = attack_ms;
-  spec.envelope.decay_ms = decay_ms;
-  spec.envelope.sustain = sustain;
-  spec.envelope.release_ms = release_ms;
-  spec.filter.enabled = filter_enabled != 0;
-  spec.filter.cutoff_hz = cutoff_hz;
-  return spec;
-}
-
 template <typename Callback>
 int32_t WrapFfiCall(Callback&& callback) {
   try {
@@ -597,7 +701,8 @@ int32_t WrapFfiCall(Callback&& callback) {
 
 class AndroidFfiBridge {
  public:
-  AndroidFfiBridge() = default;
+  AndroidFfiBridge() : aaudio_(&core_) {}
+
   ~AndroidFfiBridge() {
     try {
       DisposeEngine();
@@ -606,39 +711,39 @@ class AndroidFfiBridge {
   }
 
   void Initialize(double master_volume) {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      master_volume_ = std::clamp(master_volume, 0.0, 1.0);
-      if (running_) {
-        return;
-      }
+    core_.SetMasterVolume(master_volume);
+    if (core_.IsRunning()) {
+      return;
     }
 
-    audio_track_.Open();
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      running_ = true;
+    // Prefer low-latency AAudio on API 27+, falling back to AudioTrack JNI.
+    using_aaudio_ = aaudio_.Open();
+    if (!using_aaudio_) {
+      core_.SetSampleRate(kDefaultSampleRate);
+      audio_track_.Open();
     }
-    scheduler_thread_ = std::thread([this]() { SchedulerLoop(); });
-    render_thread_ = std::thread([this]() { RenderLoop(); });
+
+    core_.SetRunning(true);
+    scheduler_thread_ = std::thread([this]() { core_.SchedulerLoop(); });
+    if (!using_aaudio_) {
+      render_thread_ = std::thread([this]() { RenderLoop(); });
+    }
   }
 
   void DisposeEngine() {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (!running_) {
-        synths_.clear();
-        scheduled_.clear();
-        voices_.clear();
-        return;
-      }
-      running_ = false;
-      synths_.clear();
-      scheduled_.clear();
-      voices_.clear();
+    const bool was_running = core_.IsRunning();
+    core_.ResetAll();
+    if (!was_running) {
+      return;
     }
-    cv_.notify_all();
-    audio_track_.RequestStop();
+
+    if (using_aaudio_) {
+      aaudio_.Close();
+      using_aaudio_ = false;
+    } else {
+      audio_track_.RequestStop();
+    }
+
     if (scheduler_thread_.joinable()) {
       scheduler_thread_.join();
     }
@@ -648,126 +753,31 @@ class AndroidFfiBridge {
     audio_track_.Close();
   }
 
-  void SetMasterVolume(double volume) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    master_volume_ = std::clamp(volume, 0.0, 1.0);
-  }
+  void SetMasterVolume(double volume) { core_.SetMasterVolume(volume); }
 
   int32_t CreateSynth(const SynthSpec& spec) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const int32_t handle = next_synth_handle_++;
-    synths_[handle] = spec;
-    return handle;
+    return core_.CreateSynth(spec);
   }
 
   void UpdateSynth(int32_t synth_handle, const SynthSpec& spec) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = synths_.find(synth_handle);
-    if (it == synths_.end()) {
-      throw std::runtime_error("Unknown ffi synth handle: " +
-                               std::to_string(synth_handle));
-    }
-    it->second = spec;
+    core_.UpdateSynth(synth_handle, spec);
   }
 
   void TriggerNote(int32_t synth_handle, double frequency_hz, int duration_ms,
                    double velocity, int delay_ms) {
-    ScheduledNote note;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      const auto it = synths_.find(synth_handle);
-      if (it == synths_.end()) {
-        throw std::runtime_error("Unknown ffi synth handle: " +
-                                 std::to_string(synth_handle));
-      }
-      note.synth_handle = synth_handle;
-      note.spec = it->second;
-      note.frequency_hz = frequency_hz;
-      note.duration_ms = duration_ms;
-      note.velocity = std::clamp(velocity, 0.0, 1.0);
-      note.due_at = std::chrono::steady_clock::now() +
-                    std::chrono::milliseconds(std::max(delay_ms, 0));
-      if (delay_ms <= 0) {
-        voices_.emplace_back(note.spec, note.frequency_hz, note.duration_ms,
-                             note.velocity);
-        return;
-      }
-      scheduled_.push_back(note);
-    }
-    cv_.notify_all();
+    core_.TriggerNote(synth_handle, frequency_hz, duration_ms, velocity,
+                      delay_ms);
   }
 
   void CancelScheduledNotes(int32_t synth_handle) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (synth_handle < 0) {
-      scheduled_.clear();
-    } else {
-      scheduled_.erase(
-          std::remove_if(scheduled_.begin(), scheduled_.end(),
-                         [&](const ScheduledNote& note) {
-                           return note.synth_handle == synth_handle;
-                         }),
-          scheduled_.end());
-    }
-    cv_.notify_all();
+    core_.CancelScheduledNotes(synth_handle);
   }
 
-  void Panic() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    scheduled_.clear();
-    voices_.clear();
-    cv_.notify_all();
-  }
+  void Panic() { core_.Panic(); }
 
-  void DisposeSynth(int32_t synth_handle) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    synths_.erase(synth_handle);
-    scheduled_.erase(
-        std::remove_if(scheduled_.begin(), scheduled_.end(),
-                       [&](const ScheduledNote& note) {
-                         return note.synth_handle == synth_handle;
-                       }),
-        scheduled_.end());
-  }
+  void DisposeSynth(int32_t synth_handle) { core_.DisposeSynth(synth_handle); }
 
  private:
-  void SchedulerLoop() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    while (running_) {
-      if (scheduled_.empty()) {
-        cv_.wait(lock, [&] { return !running_ || !scheduled_.empty(); });
-        continue;
-      }
-
-      const auto next_it = std::min_element(
-          scheduled_.begin(), scheduled_.end(),
-          [](const ScheduledNote& left, const ScheduledNote& right) {
-            return left.due_at < right.due_at;
-          });
-
-      cv_.wait_until(lock, next_it->due_at);
-      if (!running_) {
-        continue;
-      }
-
-      const auto now = std::chrono::steady_clock::now();
-      std::vector<ScheduledNote> due_notes;
-      for (auto it = scheduled_.begin(); it != scheduled_.end();) {
-        if (it->due_at <= now) {
-          due_notes.push_back(*it);
-          it = scheduled_.erase(it);
-        } else {
-          ++it;
-        }
-      }
-
-      for (const auto& note : due_notes) {
-        voices_.emplace_back(note.spec, note.frequency_hz, note.duration_ms,
-                             note.velocity);
-      }
-    }
-  }
-
   void RenderLoop() {
     try {
       ScopedEnv scoped_env;
@@ -780,8 +790,8 @@ class AndroidFfiBridge {
         return;
       }
 
-      while (IsRunning()) {
-        FillBuffer(buffer);
+      while (core_.IsRunning()) {
+        core_.FillStereoBuffer(buffer.data(), kBufferFrames);
         if (!audio_track_.Write(env, jni_buffer.get(), buffer.data(),
                                 buffer.size())) {
           break;
@@ -792,42 +802,12 @@ class AndroidFfiBridge {
     }
   }
 
-  void FillBuffer(std::vector<int16_t>& buffer) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (size_t frame = 0; frame < kBufferFrames; ++frame) {
-      double mixed = 0.0;
-      for (auto it = voices_.begin(); it != voices_.end();) {
-        mixed += it->NextSample();
-        if (it->IsFinished()) {
-          it = voices_.erase(it);
-        } else {
-          ++it;
-        }
-      }
-      const double sample = std::clamp(mixed * master_volume_, -1.0, 1.0);
-      const int16_t encoded =
-          static_cast<int16_t>(sample * static_cast<double>(INT16_MAX));
-      buffer[frame * kChannels] = encoded;
-      buffer[frame * kChannels + 1] = encoded;
-    }
-  }
-
-  bool IsRunning() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return running_;
-  }
-
-  std::mutex mutex_;
-  std::condition_variable cv_;
-  bool running_ = false;
-  double master_volume_ = 0.8;
-  int32_t next_synth_handle_ = 1;
+  SynthCore core_{kDefaultSampleRate};
+  AAudioOutput aaudio_;
   AudioTrackBridge audio_track_;
+  bool using_aaudio_ = false;
   std::thread scheduler_thread_;
   std::thread render_thread_;
-  std::unordered_map<int32_t, SynthSpec> synths_;
-  std::vector<ScheduledNote> scheduled_;
-  std::vector<Voice> voices_;
 };
 
 AndroidFfiBridge& GetBridge() {
